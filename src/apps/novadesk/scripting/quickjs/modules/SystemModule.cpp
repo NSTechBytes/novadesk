@@ -1019,9 +1019,13 @@ JSValue JsWebFetch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string data;
     std::string error;
 
-    ok = shared::system::WebFetch(pathOrUrl, data);
+    ok = shared::system::WebFetch(pathOrUrl, data, &error);
     if (!ok) {
-      error = "webFetch failed";
+      if (error.empty()) {
+        error = "webFetch failed";
+      }
+      Logging::Log(LogLevel::Error, L"webFetch('%s') failed: %s",
+                   pathOrUrl.c_str(), Utils::ToWString(error).c_str());
     }
 
     // Check shutdown again after the (potentially long) network call.

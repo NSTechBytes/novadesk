@@ -377,12 +377,14 @@ constexpr size_t kWebFetchMaxResponseBytes = 64u * 1024u * 1024u;
  *
  * @param url The URL to fetch.
  * @param outData Receives the response body.
+ * @param outError Optional pointer to receive an error description on failure.
  *
  * @return True if the fetch succeeded.
  *
  * @warning Responses larger than kWebFetchMaxResponseBytes are rejected.
  */
-bool WebFetch(const std::wstring &url, std::string &outData);
+bool WebFetch(const std::wstring &url, std::string &outData,
+              std::string *outError = nullptr);
 
 /**
  * @brief Reads a registry value.

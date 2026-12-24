@@ -32,7 +32,7 @@
 #include <audiopolicy.h>
 #include <powrprof.h>
 #include <iphlpapi.h>
-#include <wininet.h>
+#include <winhttp.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -68,7 +68,7 @@ static const IID IID_IAudioMeterInformation_Local = {
 #pragma comment(lib, "Winmm.lib")
 #pragma comment(lib, "PowrProf.lib")
 #pragma comment(lib, "Iphlpapi.lib")
-#pragma comment(lib, "Wininet.lib")
+#pragma comment(lib, "Winhttp.lib")
 #pragma comment(lib, "Pdh.lib")
 
 namespace novadesk::shared::system {
@@ -1901,19 +1901,84 @@ bool GetCurrentWallpaperPath(std::wstring &outPath) {
 // Webfetch
 // *****************************************************************************
 
-bool WebFetch(const std::wstring &url, std::string &outData) {
+namespace {
+struct ScopedWinHttpHandle {
+  HINTERNET handle = nullptr;
+  ~ScopedWinHttpHandle() {
+    if (handle) {
+      WinHttpCloseHandle(handle);
+    }
+  }
+  ScopedWinHttpHandle() = default;
+  ScopedWinHttpHandle(const ScopedWinHttpHandle &) = delete;
+  ScopedWinHttpHandle &operator=(const ScopedWinHttpHandle &) = delete;
+};
+
+std::string FormatWinHttpError(const char *stage, DWORD err) {
+  std::string message;
+  LPSTR rawMsg = nullptr;
+  DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_IGNORE_INSERTS;
+  HMODULE hWinHttp = nullptr;
+  if (err >= WINHTTP_ERROR_BASE && err <= WINHTTP_ERROR_LAST) {
+    hWinHttp = GetModuleHandleW(L"winhttp.dll");
+    if (hWinHttp) {
+      flags |= FORMAT_MESSAGE_FROM_HMODULE;
+    }
+  }
+  if (!(flags & FORMAT_MESSAGE_FROM_HMODULE)) {
+    flags |= FORMAT_MESSAGE_FROM_SYSTEM;
+  }
+
+  DWORD len = FormatMessageA(flags, hWinHttp, err,
+                             MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                             reinterpret_cast<LPSTR>(&rawMsg), 0, nullptr);
+  if (len > 0 && rawMsg) {
+    message.assign(rawMsg, len);
+    while (!message.empty() &&
+           (message.back() == '\r' || message.back() == '\n' ||
+            message.back() == ' ' || message.back() == '.')) {
+      message.pop_back();
+    }
+  }
+  if (rawMsg) {
+    LocalFree(rawMsg);
+  }
+
+  std::ostringstream oss;
+  oss << stage << " failed (error " << err;
+  if (!message.empty()) {
+    oss << ": " << message;
+  }
+  oss << ")";
+  return oss.str();
+}
+} // namespace
+
+bool WebFetch(const std::wstring &url, std::string &outData,
+              std::string *outError) {
   outData.clear();
+  if (outError) {
+    outError->clear();
+  }
+  const auto setError = [outError](const std::string &msg) {
+    if (outError) {
+      *outError = msg;
+    }
+  };
+
   if (url.empty()) {
+    setError("WebFetch: empty URL");
     return false;
   }
 
-  const auto appendResponseData = [&outData, &url](const char *data,
-                                                   size_t size) -> bool {
+  const auto appendResponseData = [&outData, &url, &setError](const char *data,
+                                                              size_t size) -> bool {
     if (outData.size() >= kWebFetchMaxResponseBytes ||
         size > kWebFetchMaxResponseBytes - outData.size()) {
       Logging::Log(LogLevel::Error,
                    L"WebFetch: Response from '%s' exceeds the %zu-byte limit",
                    url.c_str(), kWebFetchMaxResponseBytes);
+      setError("Response exceeds maximum size limit");
       outData.clear();
       return false;
     }
@@ -1935,6 +2000,7 @@ bool WebFetch(const std::wstring &url, std::string &outData) {
 
     std::ifstream f(std::filesystem::path(path), std::ios::binary);
     if (!f.is_open()) {
+      setError("Failed to open local file");
       return false;
     }
 
@@ -1943,53 +2009,169 @@ bool WebFetch(const std::wstring &url, std::string &outData) {
       if (!appendResponseData(buffer, static_cast<size_t>(f.gcount())))
         return false;
     }
-    return !f.bad();
+    if (f.bad()) {
+      setError("Failed to read local file");
+      return false;
+    }
+    return true;
   }
 
-  HINTERNET hInternet = InternetOpenW(
-      L"Novadesk WebFetch", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-  if (!hInternet) {
+  URL_COMPONENTSW urlComp = {};
+  urlComp.dwStructSize = sizeof(urlComp);
+  std::vector<wchar_t> hostBuf(url.length() + 1, L'\0');
+  std::vector<wchar_t> pathBuf(url.length() + 1, L'\0');
+  urlComp.lpszHostName = hostBuf.data();
+  urlComp.dwHostNameLength = static_cast<DWORD>(hostBuf.size());
+  urlComp.lpszUrlPath = pathBuf.data();
+  urlComp.dwUrlPathLength = static_cast<DWORD>(pathBuf.size());
+
+  if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.length()), 0,
+                       &urlComp)) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpCrackUrl", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
     return false;
   }
 
-  DWORD timeout = 15000;
-  InternetSetOption(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeout,
-                    sizeof(timeout));
-  InternetSetOption(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeout,
-                    sizeof(timeout));
-
-  DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
-  if (url.rfind(L"https://", 0) == 0) {
-    flags |= INTERNET_FLAG_SECURE;
-  }
-  HINTERNET hUrl =
-      InternetOpenUrlW(hInternet, url.c_str(), nullptr, 0, flags, 0);
-  if (!hUrl) {
-    InternetCloseHandle(hInternet);
+  ScopedWinHttpHandle hSession;
+  hSession.handle = WinHttpOpen(L"Novadesk WebFetch",
+                                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                WINHTTP_NO_PROXY_NAME,
+                                WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession.handle) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpOpen", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s",
+                 Utils::ToWString(errStr).c_str());
     return false;
   }
 
-  char buffer[4096];
-  bool readSucceeded = true;
+  // Reliable timeouts (ms): resolve=10s, connect=10s, send=15s, receive=15s
+  WinHttpSetTimeouts(hSession.handle, 10000, 10000, 15000, 15000);
+
+  ScopedWinHttpHandle hConnect;
+  hConnect.handle =
+      WinHttpConnect(hSession.handle, hostBuf.data(), urlComp.nPort, 0);
+  if (!hConnect.handle) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpConnect", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
+    return false;
+  }
+
+  const DWORD reqFlags =
+      (urlComp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+  const wchar_t *objectName =
+      (pathBuf[0] != L'\0') ? pathBuf.data() : L"/";
+  ScopedWinHttpHandle hRequest;
+  hRequest.handle = WinHttpOpenRequest(
+      hConnect.handle, L"GET", objectName, nullptr, WINHTTP_NO_REFERER,
+      WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags);
+  if (!hRequest.handle) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpOpenRequest", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
+    return false;
+  }
+
+  if (!WinHttpSendRequest(hRequest.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpSendRequest", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
+    return false;
+  }
+
+  if (!WinHttpReceiveResponse(hRequest.handle, nullptr)) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpReceiveResponse", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
+    return false;
+  }
+
+  DWORD statusCode = 0;
+  DWORD statusCodeSize = sizeof(statusCode);
+  if (!WinHttpQueryHeaders(
+          hRequest.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+          WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusCodeSize,
+          WINHTTP_NO_HEADER_INDEX)) {
+    const std::string errStr =
+        FormatWinHttpError("WinHttpQueryHeaders", GetLastError());
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
+    return false;
+  }
+
+  if (statusCode < 200 || statusCode >= 300) {
+    wchar_t statusTextBuf[256] = {};
+    DWORD statusTextSize = sizeof(statusTextBuf);
+    std::string statusText;
+    if (WinHttpQueryHeaders(hRequest.handle, WINHTTP_QUERY_STATUS_TEXT,
+                            WINHTTP_HEADER_NAME_BY_INDEX, statusTextBuf,
+                            &statusTextSize, WINHTTP_NO_HEADER_INDEX)) {
+      statusText = Utils::ToString(statusTextBuf);
+    }
+
+    std::ostringstream oss;
+    oss << "HTTP " << statusCode;
+    if (!statusText.empty()) {
+      oss << " " << statusText;
+    }
+    const std::string errStr = oss.str();
+    setError(errStr);
+    Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                 Utils::ToWString(errStr).c_str(), url.c_str());
+    return false;
+  }
+
   while (true) {
-    DWORD bytesRead = 0;
-    if (!InternetReadFile(hUrl, buffer, sizeof(buffer), &bytesRead)) {
-      readSucceeded = false;
+    DWORD available = 0;
+    if (!WinHttpQueryDataAvailable(hRequest.handle, &available)) {
+      const std::string errStr =
+          FormatWinHttpError("WinHttpQueryDataAvailable", GetLastError());
+      setError(errStr);
+      Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                   Utils::ToWString(errStr).c_str(), url.c_str());
+      outData.clear();
+      return false;
+    }
+    if (available == 0) {
       break;
     }
-    if (bytesRead == 0)
-      break;
 
-    if (!appendResponseData(buffer, bytesRead)) {
-      readSucceeded = false;
+    std::vector<char> buffer(available);
+    DWORD bytesRead = 0;
+    if (!WinHttpReadData(hRequest.handle, buffer.data(), available,
+                         &bytesRead)) {
+      const std::string errStr =
+          FormatWinHttpError("WinHttpReadData", GetLastError());
+      setError(errStr);
+      Logging::Log(LogLevel::Error, L"WebFetch: %s (URL: %s)",
+                   Utils::ToWString(errStr).c_str(), url.c_str());
+      outData.clear();
+      return false;
+    }
+    if (bytesRead == 0) {
       break;
+    }
+
+    if (!appendResponseData(buffer.data(), bytesRead)) {
+      return false;
     }
   }
 
-  InternetCloseHandle(hUrl);
-  InternetCloseHandle(hInternet);
-  if (!readSucceeded)
-    outData.clear();
-  return readSucceeded;
+  return true;
 }
 } // namespace novadesk::shared::system
