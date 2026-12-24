@@ -254,10 +254,10 @@ void TextElement::Render(ID2D1DeviceContext *context) {
                      m_Id.c_str(), fontFace.c_str());
         pCollection = nullptr;
       } else {
-        Logging::Log(LogLevel::Debug,
-                     L"TextElement(%s): Using custom font collection from '%s' "
-                     L"(Family found)",
-                     m_Id.c_str(), m_FontPath.c_str());
+        // Logging::Log(LogLevel::Debug,
+        //              L"TextElement(%s): Using custom font collection from '%s' "
+        //              L"(Family found)",
+        //              m_Id.c_str(), m_FontPath.c_str());
       }
     } else {
       Logging::Log(LogLevel::Warn,
