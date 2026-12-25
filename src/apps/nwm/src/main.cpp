@@ -196,8 +196,11 @@ bool LoadWidgetMeta(const fs::path &widgetPath, WidgetMeta &outMeta) {
 void PrintUsage() {
   std::cout << "Novadesk Widget Maker (nwm)" << std::endl;
   std::cout << "Usage:" << std::endl;
-  std::cout << "  nwm init <widget-name>    - Create a new widget in current "
-               "directory"
+  std::cout << "  nwm init <widget-name> [options] - Create a new widget in "
+               "current directory"
+            << std::endl;
+  std::cout << "      --locales, --localization      - Copy localization files "
+               "(default: skip)"
             << std::endl;
   std::cout << "  nwm run                   - Run widget in current directory"
             << std::endl;
@@ -1172,7 +1175,7 @@ bool ParseExcludeItems(const nlohmann::json &meta,
   return true;
 }
 
-bool InitWidget(const std::string &name) {
+bool InitWidget(const std::string &name, bool copyLocales = false) {
   if (name.empty()) {
     std::cerr << "Error: Widget name required for init" << std::endl;
     return false;
@@ -1197,30 +1200,35 @@ bool InitWidget(const std::string &name) {
     if (fs::exists(templateDir)) {
       fs::copy(templateDir, baseDir, fs::copy_options::recursive);
 
-      // Keep generated widgets self-contained. In an installed copy nwm.exe
-      // lives in <install>\\nwm and the shared catalogs live in
-      // <install>\\locales. Walking ancestors also supports invoking a build
-      // output directly from the source tree.
-      fs::path localesDir;
-      for (fs::path candidate = exeDir; !candidate.empty();
-           candidate = candidate.parent_path()) {
-        const fs::path possibleLocales = candidate / "locales";
-        if (fs::exists(possibleLocales) && fs::is_directory(possibleLocales)) {
-          localesDir = possibleLocales;
-          break;
+      if (copyLocales) {
+        // Keep generated widgets self-contained. In an installed copy nwm.exe
+        // lives in <install>\\nwm and the shared catalogs live in
+        // <install>\\locales. Walking ancestors also supports invoking a build
+        // output directly from the source tree.
+        fs::path localesDir;
+        for (fs::path candidate = exeDir; !candidate.empty();
+             candidate = candidate.parent_path()) {
+          const fs::path possibleLocales = candidate / "locales";
+          if (fs::exists(possibleLocales) &&
+              fs::is_directory(possibleLocales)) {
+            localesDir = possibleLocales;
+            break;
+          }
+
+          const fs::path parent = candidate.parent_path();
+          if (parent == candidate) {
+            break;
+          }
         }
 
-        const fs::path parent = candidate.parent_path();
-        if (parent == candidate) {
-          break;
+        if (localesDir.empty()) {
+          throw std::runtime_error(
+              "Locales directory was not found near nwm.exe");
         }
-      }
 
-      if (localesDir.empty()) {
-        throw std::runtime_error("Locales directory was not found near nwm.exe");
+        fs::copy(localesDir, baseDir / "locales",
+                 fs::copy_options::recursive);
       }
-
-      fs::copy(localesDir, baseDir / "locales", fs::copy_options::recursive);
 
       // Replace name in meta.json
       fs::path metaPath = baseDir / "meta.json";
@@ -1711,8 +1719,25 @@ int main(int argc, char *argv[]) {
   if (command == "--install") {
     return InstallFromSelf() ? 0 : 1;
   } else if (command == "init") {
-    std::string widgetName = (argc > 2) ? argv[2] : "";
-    return InitWidget(widgetName) ? 0 : 1;
+    std::string widgetName;
+    bool copyLocales = false;
+    for (int i = 2; i < argc; ++i) {
+      std::string arg = argv[i];
+      if (arg == "--locales" || arg == "--localization") {
+        copyLocales = true;
+      } else if (!arg.empty() && arg[0] == '-') {
+        std::cerr << "Error: Unknown option for init: " << arg << std::endl;
+        PrintUsage();
+        return 1;
+      } else if (widgetName.empty()) {
+        widgetName = arg;
+      } else {
+        std::cerr << "Error: Unexpected argument for init: " << arg << std::endl;
+        PrintUsage();
+        return 1;
+      }
+    }
+    return InitWidget(widgetName, copyLocales) ? 0 : 1;
   } else if (command == "run") {
     std::string widgetPath;
     std::vector<std::string> extraArgs;
